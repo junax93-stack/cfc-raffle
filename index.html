@@ -507,4 +507,593 @@
     projectId: "cfc-san-nicolas-raffle-91429",
     storageBucket: "cfc-san-nicolas-raffle-91429.firebasestorage.app",
     messagingSenderId: "888739012246",
-    appId: "1:888739012246:web:1386a5446
+    appId: "1:888739012246:web:1386a54469ac00cd456cb7"
+  };
+
+  const app = initializeApp(firebaseConfig);
+  const db = getDatabase(app);
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("./sw.js").catch(() => {});
+  }
+
+  const CACHE_KEY = "cfc_sannicolas_live_cache_v2";
+  const WHEEL_COLORS = ["#c81e3a", "#059669", "#d97706", "#0d9488", "#b91c1c", "#15803d", "#ca8a04", "#2563eb", "#be123c", "#047857"];
+  const isQrGuestMode = new URLSearchParams(window.location.search).get("checkin") === "1";
+
+  let state = loadCache();
+  let isSpinning = false;
+  let currentRotation = 0;
+  let lastWinnerEntryId = null;
+  let audioCtx = null;
+
+  function defaultState() {
+    return {
+      eventTitle: "CFC San Nicolas Chapter — Christmas Party",
+      prizeLabel: "Surprise Gift!",
+      poolFilter: "ALL",
+      removeWinner: true,
+      soundEnabled: true,
+      snowEnabled: true,
+      kioskLocked: false,
+      kioskPin: "1234",
+      nextTicketNumber: 1,
+      guests: [],
+      winners: []
+    };
+  }
+
+  function loadCache() {
+    try {
+      const raw = localStorage.getItem(CACHE_KEY);
+      return raw ? { ...defaultState(), ...JSON.parse(raw) } : defaultState();
+    } catch { return defaultState(); }
+  }
+  function saveCache() { localStorage.setItem(CACHE_KEY, JSON.stringify(state)); }
+
+  function escapeHtml(str) {
+    return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+  function formatTicket(num) { return `CFC-${String(num).padStart(4, "0")}`; }
+  function genId() { return crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`; }
+  function secureRandomFloat() { const a = new Uint32Array(1); crypto.getRandomValues(a); return a[0] / (0xFFFFFFFF + 1); }
+  function secureRandomInt(max) { return Math.floor(secureRandomFloat() * max); }
+
+  function toast(message, isError = false) {
+    const box = document.getElementById("toastBox");
+    const el = document.createElement("div");
+    el.className = `toast ${isError ? "error" : ""}`;
+    el.textContent = message;
+    box.appendChild(el);
+    setTimeout(() => el.remove(), 3500);
+  }
+
+  // Firebase Live Sync Listeners
+  onValue(ref(db, ".info/connected"), (snap) => {
+    const connected = snap.val() === true;
+    const badge = document.getElementById("syncBadge");
+    badge.textContent = connected ? "🟢 Live Sync" : "🟡 Reconnecting";
+    badge.className = `pill-stat ${connected ? "sync-live" : "sync-off"}`;
+  });
+
+  onValue(ref(db, "guests"), (snap) => {
+    const val = snap.val() || {};
+    state.guests = Object.values(val).sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
+    saveCache();
+    renderAll();
+  });
+
+  onValue(ref(db, "winners"), (snap) => {
+    const val = snap.val() || {};
+    state.winners = Object.values(val).sort((a, b) => (b.drawnAt || "").localeCompare(a.drawnAt || ""));
+    saveCache();
+    renderAll();
+  });
+
+  onValue(ref(db, "meta/nextTicketNumber"), (snap) => {
+    state.nextTicketNumber = (snap.val() || 0) + 1;
+    saveCache();
+    document.getElementById("nextTicketPreview").textContent = `Next: ${formatTicket(state.nextTicketNumber)}`;
+  });
+
+  onValue(ref(db, "settings"), (snap) => {
+    const s = snap.val();
+    if (!s) return;
+    if (s.eventTitle) state.eventTitle = s.eventTitle;
+    if (s.prizeLabel !== undefined) state.prizeLabel = s.prizeLabel;
+    if (s.poolFilter) state.poolFilter = s.poolFilter;
+    if (typeof s.removeWinner === "boolean") state.removeWinner = s.removeWinner;
+    saveCache();
+    renderAll();
+  });
+
+  // Audio
+  function ensureAudio() {
+    if (!state.soundEnabled) return null;
+    if (!audioCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (Ctx) audioCtx = new Ctx();
+    }
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+    return audioCtx;
+  }
+  function playTick() {
+    const ctx = ensureAudio(); if (!ctx) return;
+    const osc = ctx.createOscillator(), gain = ctx.createGain();
+    osc.type = "triangle"; osc.frequency.setValueAtTime(780, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(240, ctx.currentTime + 0.035);
+    gain.gain.setValueAtTime(0.14, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.04);
+    osc.connect(gain).connect(ctx.destination); osc.start(); osc.stop(ctx.currentTime + 0.045);
+  }
+  function playWinFanfare() {
+    const ctx = ensureAudio(); if (!ctx) return;
+    [523.25, 659.25, 783.99, 1046.5].forEach((freq, idx) => {
+      const osc = ctx.createOscillator(), gain = ctx.createGain(), start = ctx.currentTime + idx * 0.09;
+      osc.type = "sine"; osc.frequency.setValueAtTime(freq, start);
+      gain.gain.setValueAtTime(0.18, start); gain.gain.exponentialRampToValueAtTime(0.001, start + 0.4);
+      osc.connect(gain).connect(ctx.destination); osc.start(start); osc.stop(start + 0.42);
+    });
+  }
+
+  // Snowfall
+  const snowCanvas = document.getElementById("snowCanvas"), snowCtx = snowCanvas.getContext("2d");
+  let snowflakes = [];
+  function initSnow() {
+    snowCanvas.width = window.innerWidth; snowCanvas.height = window.innerHeight;
+    snowflakes = Array.from({ length: 40 }, () => ({
+      x: Math.random() * snowCanvas.width, y: Math.random() * snowCanvas.height,
+      r: 1.5 + Math.random() * 2.4, vy: 0.45 + Math.random() * 1.0,
+      vx: (Math.random() - 0.5) * 0.5, alpha: 0.22 + Math.random() * 0.45
+    }));
+  }
+  function animateSnow() {
+    snowCtx.clearRect(0, 0, snowCanvas.width, snowCanvas.height);
+    if (state.snowEnabled) {
+      snowflakes.forEach(f => {
+        f.y += f.vy; f.x += f.vx;
+        if (f.y > snowCanvas.height) { f.y = -5; f.x = Math.random() * snowCanvas.width; }
+        if (f.x > snowCanvas.width) f.x = 0; if (f.x < 0) f.x = snowCanvas.width;
+        snowCtx.beginPath(); snowCtx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+        snowCtx.fillStyle = `rgba(255,255,255,${f.alpha})`; snowCtx.fill();
+      });
+    }
+    requestAnimationFrame(animateSnow);
+  }
+  window.addEventListener("resize", initSnow); initSnow(); animateSnow();
+
+  // Tabs
+  const tabBtns = document.querySelectorAll(".tab-btn");
+  function switchTab(tabName) {
+    if ((state.kioskLocked || isQrGuestMode) && tabName !== "register") {
+      toast("Registration screen is locked.", true); return;
+    }
+    tabBtns.forEach(b => b.classList.toggle("active", b.dataset.tab === tabName));
+    document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
+    document.getElementById(`view-${tabName}`).classList.add("active");
+    if (tabName === "wheel") drawWheel();
+  }
+  tabBtns.forEach(btn => btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
+
+  // Registration
+  document.getElementById("registrationForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const nameEl = document.getElementById("regName");
+    const ministryEl = document.getElementById("regMinistry");
+    const groupEl = document.getElementById("regGroup");
+    const contactEl = document.getElementById("regContact");
+    const btn = document.getElementById("regSubmitBtn");
+
+    const name = nameEl.value.trim(), ministry = ministryEl.value;
+    const group = groupEl.value.trim(), contact = contactEl.value.trim();
+    if (!name) { toast("Please enter a name.", true); return; }
+
+    const normName = name.toLowerCase(), normContact = contact.toLowerCase();
+    const duplicate = state.guests.find(g =>
+      (normContact && g.contact && g.contact.toLowerCase() === normContact) ||
+      g.name.toLowerCase() === normName
+    );
+    if (duplicate) { toast(`Already checked in: ${duplicate.name} (${duplicate.ticket})`, true); return; }
+
+    btn.disabled = true;
+    btn.textContent = "Issuing Ticket...";
+    try {
+      const tx = await runTransaction(ref(db, "meta/nextTicketNumber"), (curr) => (curr || 0) + 1);
+      const ticket = formatTicket(tx.snapshot.val());
+      const id = genId();
+      await set(ref(db, `guests/${id}`), {
+        id, ticket, name, ministry, group, contact, eligible: true, createdAt: new Date().toISOString()
+      });
+      document.getElementById("bannerGuestName").textContent = `${name} (${ministry})`;
+      document.getElementById("bannerTicketCode").textContent = ticket;
+      document.getElementById("lastTicketBanner").classList.add("show");
+      nameEl.value = ""; contactEl.value = ""; nameEl.focus();
+      toast(`Issued ticket ${ticket} to ${name}!`);
+    } catch {
+      toast("Connection error. Check internet & try again.", true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Register & Issue Christmas Raffle Ticket";
+    }
+  });
+
+  // Sample Loader
+  document.getElementById("loadDemoBtn").addEventListener("click", async () => {
+    const samples = [
+      ["Bro. Ramon & Sis. Lorna Reyes", "CFC", "Unit 1 - San Nicolas", "0917-101-2233"],
+      ["Bro. Carlo & Sis. Nina Mendoza", "CFC", "Unit 1 - San Nicolas", "0918-221-8899"],
+      ["Sis. Teresa Santos", "HOLD", "HOLD San Nicolas", "0917-555-3344"],
+      ["Bro. Danilo Bautista", "SOLD", "SOLD San Nicolas", "0920-445-9900"],
+      ["Paolo Villanueva", "YFC", "YFC Campus", ""],
+      ["Bro. Mark & Sis. Bea Aquino", "CFC", "Unit 2 - San Nicolas", "0999-321-7788"],
+      ["Clarisse Lim", "SFC", "SFC North", ""],
+      ["Bro. Efren & Sis. Mila Cruz", "CFC", "Unit 3 - San Nicolas", "0917-888-1234"],
+      ["Joshua Tan", "KFC", "KFC San Nicolas", ""],
+      ["Sis. Maribel Ocampo", "Guest", "Visitor - Family", ""]
+    ];
+    let added = 0;
+    for (const [name, ministry, group, contact] of samples) {
+      if (!state.guests.some(g => g.name.toLowerCase() === name.toLowerCase())) {
+        const tx = await runTransaction(ref(db, "meta/nextTicketNumber"), c => (c || 0) + 1);
+        const id = genId();
+        await set(ref(db, `guests/${id}`), {
+          id, ticket: formatTicket(tx.snapshot.val()), name, ministry, group, contact, eligible: true, createdAt: new Date().toISOString()
+        });
+        added++;
+      }
+    }
+    toast(added ? `Added ${added} sample CFC attendees.` : "Sample attendees already loaded.");
+  });
+
+  // Wheel
+  const wheelCanvas = document.getElementById("wheelCanvas"), wCtx = wheelCanvas.getContext("2d");
+  const pointerEl = document.getElementById("wheelPointer"), centerSpinBtn = document.getElementById("centerSpinBtn");
+
+  function getWheelPool() {
+    return state.guests.filter(g => g.eligible && (state.poolFilter === "ALL" || g.ministry === state.poolFilter));
+  }
+
+  function drawWheel() {
+    const pool = getWheelPool();
+    const cx = wheelCanvas.width / 2, cy = wheelCanvas.height / 2, r = cx - 14, TAU = Math.PI * 2;
+    wCtx.clearRect(0, 0, wheelCanvas.width, wheelCanvas.height);
+
+    centerSpinBtn.style.display = pool.length > 0 ? "block" : "none";
+    document.getElementById("mainSpinBtn").disabled = pool.length === 0 || isSpinning;
+
+    if (pool.length === 0) {
+      wCtx.beginPath(); wCtx.arc(cx, cy, r, 0, TAU); wCtx.fillStyle = "#122a22"; wCtx.fill();
+      wCtx.fillStyle = "#fde68a"; wCtx.font = "bold 26px sans-serif"; wCtx.textAlign = "center"; wCtx.textBaseline = "middle";
+      wCtx.fillText("No eligible entries yet", cx, cy - 16);
+      wCtx.fillStyle = "#9ec0b3"; wCtx.font = "18px sans-serif";
+      wCtx.fillText("Check in attendees or switch Ministry Filter", cx, cy + 20);
+      return;
+    }
+
+    const sliceAngle = TAU / pool.length;
+    const fontSize = Math.max(9, Math.min(19, Math.floor(310 / pool.length)));
+
+    pool.forEach((guest, i) => {
+      const start = currentRotation + i * sliceAngle, end = start + sliceAngle;
+      wCtx.beginPath(); wCtx.moveTo(cx, cy); wCtx.arc(cx, cy, r, start, end); wCtx.closePath();
+      wCtx.fillStyle = WHEEL_COLORS[i % WHEEL_COLORS.length]; wCtx.fill();
+      wCtx.lineWidth = pool.length > 60 ? 0.8 : 2; wCtx.strokeStyle = "rgba(7, 20, 16, 0.7)"; wCtx.stroke();
+
+      wCtx.save(); wCtx.translate(cx, cy); wCtx.rotate(start + sliceAngle / 2);
+      wCtx.textAlign = "right"; wCtx.textBaseline = "middle"; wCtx.fillStyle = "#ffffff";
+      wCtx.font = `700 ${fontSize}px sans-serif`; wCtx.shadowColor = "rgba(0,0,0,0.55)"; wCtx.shadowBlur = 4;
+      const maxLen = pool.length > 50 ? 15 : 22;
+      wCtx.fillText(guest.name.length > maxLen ? guest.name.slice(0, maxLen - 1) + "…" : guest.name, r - 24, 0);
+      wCtx.restore();
+    });
+  }
+
+  function getSliceIndexAtPointer(rotation, count) {
+    const TAU = Math.PI * 2, sliceAngle = TAU / count, pointerAngle = 1.5 * Math.PI;
+    const normRot = ((rotation % TAU) + TAU) % TAU;
+    return Math.floor((((pointerAngle - normRot) % TAU + TAU) % TAU) / sliceAngle) % count;
+  }
+
+  function spinWheel() {
+    if (isSpinning) return;
+    const pool = getWheelPool();
+    if (pool.length === 0) { toast("No eligible attendees in this pool!", true); return; }
+
+    ensureAudio();
+    isSpinning = true;
+    document.getElementById("mainSpinBtn").disabled = true;
+    centerSpinBtn.disabled = true;
+
+    const TAU = Math.PI * 2, sliceAngle = TAU / pool.length;
+    const chosenIndex = secureRandomInt(pool.length), chosenGuest = pool[chosenIndex];
+    const intraOffset = (0.18 + secureRandomFloat() * 0.64) * sliceAngle;
+    const desiredMod = ((1.5 * Math.PI - (chosenIndex * sliceAngle + intraOffset)) % TAU + TAU) % TAU;
+    const currentMod = ((currentRotation % TAU) + TAU) % TAU;
+    const delta = ((desiredMod - currentMod) % TAU + TAU) % TAU;
+    const targetRotation = currentRotation + (6 + secureRandomInt(4)) * TAU + delta;
+    const startRotation = currentRotation, duration = 5600, startTime = performance.now();
+    let lastSlice = getSliceIndexAtPointer(currentRotation, pool.length);
+
+    function frame(now) {
+      const progress = Math.min((now - startTime) / duration, 1);
+      currentRotation = startRotation + (targetRotation - startRotation) * (1 - Math.pow(1 - progress, 4));
+      drawWheel();
+
+      const activeSlice = getSliceIndexAtPointer(currentRotation, pool.length);
+      if (activeSlice !== lastSlice) {
+        lastSlice = activeSlice; playTick();
+        pointerEl.classList.add("tick"); setTimeout(() => pointerEl.classList.remove("tick"), 55);
+      }
+      if (progress < 1) requestAnimationFrame(frame);
+      else {
+        isSpinning = false;
+        centerSpinBtn.disabled = false;
+        finalizeWinner(chosenGuest);
+      }
+    }
+    requestAnimationFrame(frame);
+  }
+
+  async function finalizeWinner(guest) {
+    playWinFanfare(); launchConfetti();
+    const prize = state.prizeLabel.trim() || "Surprise Gift!";
+    if (state.removeWinner) {
+      await update(ref(db, `guests/${guest.id}`), { eligible: false });
+    }
+    const winnerId = genId();
+    await set(ref(db, `winners/${winnerId}`), {
+      id: winnerId, guestId: guest.id, ticket: guest.ticket, name: guest.name,
+      ministry: guest.ministry, contact: guest.contact || "", prize, drawnAt: new Date().toISOString()
+    });
+    lastWinnerEntryId = winnerId;
+
+    document.getElementById("modalWinnerName").textContent = guest.name;
+    document.getElementById("modalWinnerMeta").textContent = `Ticket ${guest.ticket} • ${guest.ministry}${guest.group ? " • " + guest.group : ""}`;
+    document.getElementById("modalWinnerPrize").textContent = prize;
+    document.getElementById("winnerModal").classList.add("open");
+  }
+
+  document.getElementById("mainSpinBtn").addEventListener("click", spinWheel);
+  centerSpinBtn.addEventListener("click", spinWheel);
+  document.getElementById("closeWinnerModalBtn").addEventListener("click", () => document.getElementById("winnerModal").classList.remove("open"));
+  document.getElementById("redrawAbsentBtn").addEventListener("click", async () => {
+    if (lastWinnerEntryId) {
+      const entry = state.winners.find(w => w.id === lastWinnerEntryId);
+      if (entry) await update(ref(db, `winners/${lastWinnerEntryId}`), { prize: entry.prize + " (Absent / Redrawn)" });
+    }
+    document.getElementById("winnerModal").classList.remove("open");
+    spinWheel();
+  });
+
+  // Confetti
+  function launchConfetti() {
+    const c = document.getElementById("confettiCanvas"), ctx = c.getContext("2d");
+    c.width = window.innerWidth; c.height = window.innerHeight;
+    const pieces = Array.from({ length: 120 }, () => ({
+      x: Math.random() * c.width, y: -20 - Math.random() * c.height * 0.4,
+      vx: (Math.random() - 0.5) * 6, vy: 3 + Math.random() * 5, size: 6 + Math.random() * 7,
+      color: WHEEL_COLORS[Math.floor(Math.random() * WHEEL_COLORS.length)], rot: Math.random() * 360, vRot: (Math.random() - 0.5) * 10
+    }));
+    const endAt = performance.now() + 3600;
+    function tick(now) {
+      ctx.clearRect(0, 0, c.width, c.height);
+      pieces.forEach(p => {
+        p.x += p.vx; p.y += p.vy; p.rot += p.vRot;
+        ctx.save(); ctx.translate(p.x, p.y); ctx.rotate((p.rot * Math.PI) / 180);
+        ctx.fillStyle = p.color; ctx.fillRect(-p.size / 2, -p.size / 2, p.size, p.size * 0.6); ctx.restore();
+      });
+      if (now < endAt) requestAnimationFrame(tick); else ctx.clearRect(0, 0, c.width, c.height);
+    }
+    requestAnimationFrame(tick);
+  }
+
+  // Synced Settings & Surprise Presets
+  function syncSettings() {
+    update(ref(db, "settings"), {
+      eventTitle: state.eventTitle, prizeLabel: state.prizeLabel,
+      poolFilter: state.poolFilter, removeWinner: state.removeWinner
+    });
+  }
+  document.getElementById("prizeInput").addEventListener("input", (e) => { state.prizeLabel = e.target.value; renderBadges(); syncSettings(); });
+  document.querySelectorAll(".preset-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.prizeLabel = btn.dataset.prize;
+      document.getElementById("prizeInput").value = state.prizeLabel;
+      renderBadges();
+      syncSettings();
+      toast(`Prize set to: ${state.prizeLabel}`);
+    });
+  });
+  document.getElementById("wheelPoolFilter").addEventListener("change", (e) => { state.poolFilter = e.target.value; renderAll(); syncSettings(); });
+  document.getElementById("eventTitleInput").addEventListener("input", (e) => { state.eventTitle = e.target.value || "CFC San Nicolas Chapter"; renderAll(); syncSettings(); });
+  document.getElementById("removeWinnerToggle").addEventListener("change", (e) => { state.removeWinner = e.target.checked; syncSettings(); });
+  document.getElementById("soundToggle").addEventListener("change", (e) => { state.soundEnabled = e.target.checked; saveCache(); });
+  document.getElementById("snowToggle").addEventListener("change", (e) => { state.snowEnabled = e.target.checked; saveCache(); });
+
+  // Stage Fullscreen
+  document.getElementById("stageModeBtn").addEventListener("click", () => {
+    document.body.classList.add("stage-mode"); document.documentElement.requestFullscreen?.().catch(() => {});
+  });
+  document.getElementById("exitStageBtn").addEventListener("click", () => {
+    document.body.classList.remove("stage-mode"); if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+  });
+
+  // QR Check-in Poster
+  document.getElementById("openQrModalBtn").addEventListener("click", () => {
+    const checkinUrl = `${window.location.origin}${window.location.pathname}?checkin=1`;
+    document.getElementById("qrImage").src = `https://api.qrserver.com/v1/create-qr-code/?size=280x280&data=${encodeURIComponent(checkinUrl)}`;
+    document.getElementById("qrUrlText").textContent = checkinUrl;
+    document.getElementById("qrModal").classList.add("open");
+  });
+  document.getElementById("copyQrLinkBtn").addEventListener("click", async () => {
+    const url = document.getElementById("qrUrlText").textContent;
+    await navigator.clipboard?.writeText(url).catch(() => {});
+    toast("Check-in link copied!");
+  });
+  document.getElementById("closeQrModalBtn").addEventListener("click", () => document.getElementById("qrModal").classList.remove("open"));
+
+  // Kiosk Lock
+  document.getElementById("kioskToggleBtn").addEventListener("click", () => {
+    if (!state.kioskLocked) {
+      state.kioskLocked = true; saveCache(); applyKioskState(); switchTab("register"); toast("Kiosk Locked.");
+    } else {
+      document.getElementById("pinInput").value = "";
+      document.getElementById("pinModal").classList.add("open");
+      document.getElementById("pinInput").focus();
+    }
+  });
+  document.getElementById("confirmPinBtn").addEventListener("click", () => {
+    if (document.getElementById("pinInput").value.trim() === state.kioskPin) {
+      state.kioskLocked = false; saveCache(); applyKioskState();
+      document.getElementById("pinModal").classList.remove("open"); toast("Unlocked!");
+    } else toast("Incorrect PIN.", true);
+  });
+  document.getElementById("cancelPinBtn").addEventListener("click", () => document.getElementById("pinModal").classList.remove("open"));
+
+  function applyKioskState() {
+    document.body.classList.toggle("kiosk-locked", state.kioskLocked);
+    document.body.classList.toggle("qr-guest-mode", isQrGuestMode);
+    document.getElementById("kioskToggleBtn").textContent = state.kioskLocked ? "Unlock Kiosk" : "Kiosk Lock";
+  }
+
+  // Row Actions
+  document.getElementById("guestSearchInput").addEventListener("input", renderGuestTable);
+  document.getElementById("guestFilterSelect").addEventListener("change", renderGuestTable);
+  window.toggleGuestEligibility = async (id, current) => { await update(ref(db, `guests/${id}`), { eligible: !current }); };
+  window.deleteGuest = async (id) => { if (confirm("Remove this attendee?")) await remove(ref(db, `guests/${id}`)); };
+  window.reinstateWinner = async (winnerId, guestId, name) => {
+    if (guestId) await update(ref(db, `guests/${guestId}`), { eligible: true });
+    await remove(ref(db, `winners/${winnerId}`));
+    toast(`${name} reinstated.`);
+  };
+
+  // CSV Export/Import & Reset
+  const toCsvCell = v => /[",\n]/.test(String(v ?? "")) ? `"${String(v).replace(/"/g, '""')}"` : String(v ?? "");
+  function downloadCsv(name, rows) {
+    const url = URL.createObjectURL(new Blob([rows.map(r => r.map(toCsvCell).join(",")).join("\n")], { type: "text/csv;charset=utf-8;" }));
+    const a = document.createElement("a"); a.href = url; a.download = name; a.click(); URL.revokeObjectURL(url);
+  }
+  document.getElementById("exportCsvBtn").addEventListener("click", () => {
+    const rows = [["Ticket", "Name", "Ministry", "Unit/Group", "Contact", "Eligible", "CheckedInAt"]];
+    state.guests.forEach(g => rows.push([g.ticket, g.name, g.ministry, g.group, g.contact, g.eligible ? "Yes" : "No", g.createdAt]));
+    downloadCsv("cfc-san-nicolas-attendees.csv", rows);
+  });
+  document.getElementById("exportWinnersBtn").addEventListener("click", () => {
+    const rows = [["Draw", "Prize", "Winner", "Ministry", "Ticket", "Contact", "DrawnAt"]];
+    state.winners.forEach((w, i) => rows.push([state.winners.length - i, w.prize, w.name, w.ministry, w.ticket, w.contact, w.drawnAt]));
+    downloadCsv("cfc-san-nicolas-winners.csv", rows);
+  });
+  document.getElementById("csvImportInput").addEventListener("change", (e) => {
+    const file = e.target.files[0]; if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const lines = String(reader.result).split(/\r?\n/).filter(l => l.trim());
+      let added = 0;
+      for (let i = 0; i < lines.length; i++) {
+        const cols = lines[i].match(/(".*?"|[^",]+)(?=\s*,|\s*$)/g)?.map(s => s.replace(/^"|"$/g, "").replace(/""/g, '"').trim()) || [];
+        if (i === 0 && cols[0]?.toLowerCase().includes("name")) continue;
+        if (!cols[0]) continue;
+        const tx = await runTransaction(ref(db, "meta/nextTicketNumber"), c => (c || 0) + 1);
+        const id = genId();
+        await set(ref(db, `guests/${id}`), {
+          id, ticket: formatTicket(tx.snapshot.val()), name: cols[0], ministry: cols[1] || "CFC",
+          group: cols[2] || "", contact: cols[3] || "", eligible: true, createdAt: new Date().toISOString()
+        });
+        added++;
+      }
+      toast(`Imported ${added} attendees!`); e.target.value = "";
+    };
+    reader.readAsText(file);
+  });
+  document.getElementById("clearAllBtn").addEventListener("click", async () => {
+    if (!confirm("WARNING: Delete ALL attendees and winners across ALL phones?")) return;
+    if (!confirm("Final confirmation: Wipe all party data?")) return;
+    await remove(ref(db, "guests"));
+    await remove(ref(db, "winners"));
+    await set(ref(db, "meta/nextTicketNumber"), 0);
+    toast("Event reset.");
+  });
+
+  // Renderers
+  function renderBadges() {
+    const poolCount = getWheelPool().length;
+    document.getElementById("activePrizeBadge").textContent = `🎁 Now Drawing: ${state.prizeLabel.trim() || "Surprise Gift!"}`;
+    document.getElementById("activePoolBadge").textContent = `Pool (${state.poolFilter === "ALL" ? "All" : state.poolFilter}): ${poolCount} Eligible`;
+  }
+
+  function renderGuestTable() {
+    const counts = {};
+    state.guests.forEach(g => { counts[g.ministry || "CFC"] = (counts[g.ministry || "CFC"] || 0) + 1; });
+    document.getElementById("ministrySummary").innerHTML = Object.entries(counts)
+      .map(([k, v]) => `<span class="badge badge-ministry">${escapeHtml(k)}: ${v}</span>`).join("");
+
+    const q = document.getElementById("guestSearchInput").value.trim().toLowerCase();
+    const filter = document.getElementById("guestFilterSelect").value;
+    const filtered = state.guests.filter(g => {
+      if (filter === "eligible" && !g.eligible) return false;
+      if (filter === "won" && g.eligible) return false;
+      if (!q) return true;
+      return [g.ticket, g.name, g.ministry, g.group, g.contact].some(v => (v || "").toLowerCase().includes(q));
+    });
+
+    document.getElementById("guestTableBody").innerHTML = filtered.length ? filtered.map(g => `
+      <tr>
+        <td><span class="badge badge-ticket">${escapeHtml(g.ticket)}</span></td>
+        <td><strong>${escapeHtml(g.name)}</strong></td>
+        <td><span class="badge badge-ministry">${escapeHtml(g.ministry)}</span></td>
+        <td style="color:var(--muted);">${escapeHtml(g.group || "—")}</td>
+        <td><span class="badge ${g.eligible ? "badge-eligible" : "badge-won"}">${g.eligible ? "Eligible" : "Won"}</span></td>
+        <td style="text-align:right; white-space:nowrap;">
+          <button class="btn btn-ghost btn-sm" onclick="toggleGuestEligibility('${escapeHtml(g.id)}', ${!!g.eligible})">${g.eligible ? "Mark Won" : "Re-enable"}</button>
+          <button class="btn btn-danger btn-sm" onclick="deleteGuest('${escapeHtml(g.id)}')">Delete</button>
+        </td>
+      </tr>
+    `).join("") : `<tr><td colspan="6" style="text-align:center; color:var(--muted); padding:24px;">No attendees yet.</td></tr>`;
+  }
+
+  function renderAll() {
+    document.getElementById("statTotal").textContent = state.guests.length;
+    document.getElementById("statEligible").textContent = state.guests.filter(g => g.eligible).length;
+    document.getElementById("nextTicketPreview").textContent = `Next: ${formatTicket(state.nextTicketNumber)}`;
+    document.getElementById("headerEventTitle").textContent = state.eventTitle;
+    document.getElementById("stageBannerTitle").textContent = state.eventTitle;
+    if (document.activeElement?.id !== "eventTitleInput") document.getElementById("eventTitleInput").value = state.eventTitle;
+    if (document.activeElement?.id !== "prizeInput") document.getElementById("prizeInput").value = state.prizeLabel;
+    document.getElementById("wheelPoolFilter").value = state.poolFilter;
+    document.getElementById("removeWinnerToggle").checked = state.removeWinner;
+
+    const recent = state.guests.slice(0, 6);
+    document.getElementById("recentCheckinsList").innerHTML = recent.length
+      ? recent.map(g => `
+          <div class="checkin-item">
+            <div><strong>${escapeHtml(g.name)}</strong><div style="font-size:12px; color:var(--muted);">${escapeHtml(g.ministry)}${g.group ? " • " + escapeHtml(g.group) : ""}</div></div>
+            <span class="badge badge-ticket">${escapeHtml(g.ticket)}</span>
+          </div>`).join("")
+      : `<p style="color:var(--muted); font-size:14px;">No attendees checked in yet.</p>`;
+
+    document.getElementById("winnersTableBody").innerHTML = state.winners.length
+      ? state.winners.map((w, idx) => `
+          <tr>
+            <td>#${state.winners.length - idx}</td>
+            <td><strong style="color:var(--accent);">${escapeHtml(w.prize)}</strong></td>
+            <td><strong>${escapeHtml(w.name)}</strong></td>
+            <td><span class="badge badge-ministry">${escapeHtml(w.ministry || "CFC")}</span></td>
+            <td><span class="badge badge-ticket">${escapeHtml(w.ticket)}</span></td>
+            <td style="color:var(--muted); font-size:12px;">${new Date(w.drawnAt).toLocaleTimeString()}</td>
+            <td style="text-align:right;">
+              <button class="btn btn-ghost btn-sm" onclick="reinstateWinner('${escapeHtml(w.id)}','${escapeHtml(w.guestId)}','${escapeHtml(w.name)}')">Reinstate</button>
+            </td>
+          </tr>`).join("")
+      : `<tr><td colspan="7" style="text-align:center; color:var(--muted); padding:24px;">No prizes drawn yet.</td></tr>`;
+
+    renderBadges();
+    renderGuestTable();
+    drawWheel();
+    applyKioskState();
+  }
+
+  renderAll();
+</script>
+</body>
+</html>
