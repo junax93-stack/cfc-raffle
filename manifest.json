@@ -1,0 +1,9 @@
+{
+  "name": "CFC San Nicolas Christmas Raffle",
+  "short_name": "CFC Raffle",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#071410",
+  "theme_color": "#071410",
+  "orientation": "any"
+}
