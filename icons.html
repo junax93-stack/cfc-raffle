@@ -1,15 +1,189 @@
-<!DOCTYPE html><html><body style="font-family:sans-serif;padding:40px;text-align:center;">
-<h2>CFC Icon Generator</h2>
-<button onclick="dl(192)" style="padding:16px;font-size:16px;margin:8px;">1. Download icon-192.png</button><br>
-<button onclick="dl(512)" style="padding:16px;font-size:16px;margin:8px;">2. Download icon-512.png</button>
-<script>
-function dl(s){
-  const c=document.createElement('canvas'); c.width=c.height=s;
-  const x=c.getContext('2d'), g=x.createLinearGradient(0,0,s,s);
-  g.addColorStop(0,'#c81e3a'); g.addColorStop(1,'#f59e0b');
-  x.fillStyle=g; x.fillRect(0,0,s,s);
-  x.fillStyle='#fff'; x.font=`bold ${s*0.35}px sans-serif`;
-  x.textAlign='center'; x.textBaseline='middle'; x.fillText('CFC',s/2,s/2);
-  c.toBlob(b=>{const a=document.createElement('a'); a.href=URL.createObjectURL(b); a.download=`icon-${s}.png`; a.click();});
-}
-</script></body></html>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CFC Logo Enhancer & Icon Generator</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #071410; color: #f6faf7; padding: 28px; text-align: center; }
+    .box { max-width: 720px; margin: 0 auto; background: #122a22; border: 1px solid #234b3d; border-radius: 16px; padding: 24px; }
+    .grid { display: flex; flex-wrap: wrap; gap: 20px; justify-content: center; margin: 22px 0; }
+    .item { background: #0e221b; padding: 14px; border-radius: 12px; border: 1px solid #234b3d; }
+    canvas { display: block; margin: 0 auto 10px; border-radius: 12px; background: repeating-conic-gradient(#1f3b31 0% 25%, #152b23 0% 50%) 50% / 16px 16px; }
+    button { background: #c81e3a; color: #fff; border: none; padding: 10px 16px; border-radius: 8px; font-weight: 700; cursor: pointer; }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    input[type="file"] { margin: 14px 0; padding: 10px; background: #0e221b; border-radius: 8px; color: #fff; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h2>CFC San Nicolas Logo Enhancer</h2>
+    <p style="color:#9ec0b3;font-size:14px;">Select your CFC San Nicolas logo image to sharpen & generate crisp app files.</p>
+    <input type="file" id="fileInput" accept="image/*" />
+
+    <div class="grid">
+      <div class="item">
+        <canvas id="cLogo" width="160" height="160"></canvas>
+        <div style="font-size:12px;color:#9ec0b3;margin-bottom:8px;">Header Logo (512px Transparent)</div>
+        <button id="dlLogo" disabled>Download logo.png</button>
+      </div>
+      <div class="item">
+        <canvas id="c512" width="160" height="160"></canvas>
+        <div style="font-size:12px;color:#9ec0b3;margin-bottom:8px;">App Icon (512x512 Crisp)</div>
+        <button id="dl512" disabled>Download icon-512.png</button>
+      </div>
+      <div class="item">
+        <canvas id="c192" width="160" height="160"></canvas>
+        <div style="font-size:12px;color:#9ec0b3;margin-bottom:8px;">App Icon (192x192 Sharp)</div>
+        <button id="dl192" disabled>Download icon-192.png</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const outCanvases = {};
+
+    function resizeProgressive(img, targetSize, padRatio, bgColor) {
+      let w = img.naturalWidth, h = img.naturalHeight;
+      let src = document.createElement("canvas");
+      src.width = w; src.height = h;
+      let sCtx = src.getContext("2d");
+      sCtx.imageSmoothingEnabled = true;
+      sCtx.imageSmoothingQuality = "high";
+      sCtx.drawImage(img, 0, 0);
+
+      // Step down in halves for crisp text
+      while (w * 0.5 >= targetSize) {
+        const nw = Math.round(w * 0.5), nh = Math.round(h * 0.5);
+        const tmp = document.createElement("canvas");
+        tmp.width = nw; tmp.height = nh;
+        const tCtx = tmp.getContext("2d");
+        tCtx.imageSmoothingEnabled = true;
+        tCtx.imageSmoothingQuality = "high";
+        tCtx.drawImage(src, 0, 0, nw, nh);
+        src = tmp; w = nw; h = nh;
+      }
+
+      const out = document.createElement("canvas");
+      out.width = targetSize; out.height = targetSize;
+      const ctx = out.getContext("2d");
+      if (bgColor) {
+        ctx.fillStyle = bgColor;
+        ctx.fillRect(0, 0, targetSize, targetSize);
+      }
+      const pad = Math.round(targetSize * padRatio);
+      const drawSize = targetSize - pad * 2;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(src, pad, pad, drawSize, drawSize);
+      return out;
+    }
+
+    function removeOuterWhite(canvas) {
+      const w = canvas.width, h = canvas.height;
+      const ctx = canvas.getContext("2d");
+      const imgData = ctx.getImageData(0, 0, w, h);
+      const d = imgData.data;
+      const visited = new Uint8Array(w * h);
+      const queue = new Int32Array(w * h);
+      let head = 0, tail = 0;
+
+      const push = (x, y) => {
+        const idx = y * w + x;
+        if (visited[idx]) return;
+        const p = idx * 4;
+        if (d[p] >= 225 && d[p + 1] >= 225 && d[p + 2] >= 225) {
+          visited[idx] = 1;
+          queue[tail++] = idx;
+        }
+      };
+
+      push(0, 0); push(w - 1, 0); push(0, h - 1); push(w - 1, h - 1);
+      while (head < tail) {
+        const idx = queue[head++];
+        d[idx * 4 + 3] = 0;
+        const x = idx % w, y = (idx / w) | 0;
+        if (x > 0) push(x - 1, y);
+        if (x < w - 1) push(x + 1, y);
+        if (y > 0) push(x, y - 1);
+        if (y < h - 1) push(x, y + 1);
+      }
+      ctx.putImageData(imgData, 0, 0);
+    }
+
+    function sharpen(canvas, amt) {
+      const w = canvas.width, h = canvas.height;
+      const ctx = canvas.getContext("2d");
+      const srcData = ctx.getImageData(0, 0, w, h);
+      const outData = ctx.createImageData(w, h);
+      const s = srcData.data, o = outData.data;
+
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          o[i + 3] = s[i + 3];
+          if (x === 0 || y === 0 || x === w - 1 || y === h - 1 || s[i + 3] === 0) {
+            o[i] = s[i]; o[i + 1] = s[i + 1]; o[i + 2] = s[i + 2]; continue;
+          }
+          for (let c = 0; c < 3; c++) {
+            const val = s[i + c] * (1 + 4 * amt)
+              - (s[i - 4 + c] + s[i + 4 + c] + s[i - w * 4 + c] + s[i + w * 4 + c]) * amt;
+            o[i + c] = Math.max(0, Math.min(255, val));
+          }
+        }
+      }
+      ctx.putImageData(outData, 0, 0);
+    }
+
+    function showPreview(srcCanvas, previewId) {
+      const p = document.getElementById(previewId);
+      const ctx = p.getContext("2d");
+      ctx.clearRect(0, 0, p.width, p.height);
+      ctx.drawImage(srcCanvas, 0, 0, p.width, p.height);
+    }
+
+    function bindDownload(btnId, key, filename) {
+      const btn = document.getElementById(btnId);
+      btn.disabled = false;
+      btn.onclick = () => {
+        outCanvases[key].toBlob(blob => {
+          const a = document.createElement("a");
+          a.href = URL.createObjectURL(blob);
+          a.download = filename;
+          a.click();
+        }, "image/png");
+      };
+    }
+
+    document.getElementById("fileInput").addEventListener("change", (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const img = new Image();
+      img.onload = () => {
+        // 1. Transparent Header Logo (512x512)
+        const cLogo = resizeProgressive(img, 512, 0.0, null);
+        removeOuterWhite(cLogo);
+        sharpen(cLogo, 0.22);
+        outCanvases.logo = cLogo;
+        showPreview(cLogo, "cLogo");
+        bindDownload("dlLogo", "logo", "logo.png");
+
+        // 2. App Icon 512x512 (with safe padding so Android never clips text)
+        const c512 = resizeProgressive(img, 512, 0.06, "#ffffff");
+        sharpen(c512, 0.25);
+        outCanvases.i512 = c512;
+        showPreview(c512, "c512");
+        bindDownload("dl512", "i512", "icon-512.png");
+
+        // 3. App Icon 192x192 (extra crisp sharpening for small size)
+        const c192 = resizeProgressive(img, 192, 0.06, "#ffffff");
+        sharpen(c192, 0.34);
+        outCanvases.i192 = c192;
+        showPreview(c192, "c192");
+        bindDownload("dl192", "i192", "icon-192.png");
+      };
+      img.src = URL.createObjectURL(file);
+    });
+  </script>
+</body>
+</html>
