@@ -1,0 +1,8 @@
+[{
+      "relation": ["delegate_permission/common.handle_all_urls"],
+      "target": {
+        "namespace": "android_app",
+        "package_name": "io.github.junax93_stack.twa",
+        "sha256_cert_fingerprints": ["9C:5E:05:94:03:78:A2:6E:7B:CE:8A:8E:90:25:F7:2F:8A:8B:13:A6:38:02:D2:89:B3:34:53:83:D9:E7:34:A5"]
+      }
+    }]
